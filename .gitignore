@@ -1,0 +1,5 @@
+__pycache__/
+recordings/
+
+models/*.task
+models/*.onnx
