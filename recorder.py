@@ -1,4 +1,4 @@
-"""Headless Raspberry Pi phonation recording."""
+"""Headless Raspberry Pi phonation recording with a USB webcam."""
 import argparse
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -12,6 +12,7 @@ import tempfile
 from time import monotonic, sleep
 
 from audio_capture import AudioCapture, mux_audio
+from usb_camera import USBCamera
 
 
 DURATION = 60
@@ -28,7 +29,7 @@ PROMPTS = {
 
 def dependencies():
     missing = []
-    for module in ("cv2", "numpy", "mediapipe", "picamera2"):
+    for module in ("cv2", "numpy", "mediapipe"):
         try:
             importlib.import_module(module)
         except (ImportError, OSError) as exc:
@@ -172,32 +173,27 @@ def inspect_recording(path):
 
 
 def record(camera, read_frame, models, prompts, args):
-    from picamera2.encoders import H264Encoder
-    from picamera2.outputs import FfmpegOutput
-
     session = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     folder = args.output / session
     folder.mkdir()
     video = folder / "session.mkv"
-    video_only = folder / "video.mkv"
+    video_only = folder / "video.mp4"
     audio = None
-    output = FfmpegOutput(f"-t {DURATION} {video_only}")
-    errors = []
-    output.error_callback = errors.append
     events = []
     try:
-        camera.start_encoder(H264Encoder(bitrate=2_000_000), output, name="main")
-        started = monotonic()
+        started = camera.start_recording(video_only, DURATION)
+        complete = False
         try:
             audio = AudioCapture(folder / "audio.wav", args.microphone, DURATION, args.audio_backend)
-            events = guide_session(read_frame, models, prompts, started, errors, audio)
+            events = guide_session(read_frame, models, prompts, started, camera.errors, audio)
+            complete = not camera.errors
         finally:
             try:
-                camera.stop_encoder()
+                camera.finish_recording(complete)
             finally:
                 prompts.stop()
-        if errors:
-            raise RuntimeError(f"Recording failed: {errors[0]}")
+        if camera.errors:
+            raise RuntimeError(f"Recording failed: {camera.errors[0]}")
         audio.finish()
         audio_offset = audio.started - started + args.audio_offset
         mux_audio(video_only, audio.path, video, audio_offset)
@@ -255,6 +251,7 @@ def main():
     parser.add_argument("--check", action="store_true", help="Check imports, tools, and model paths")
     parser.add_argument("--face-model", type=Path, default=Path("models/blaze_face_short_range.tflite"))
     detector_arguments(parser)
+    parser.add_argument("--camera", default="/dev/video0", help="V4L2 USB camera device path")
     parser.add_argument("--output", type=Path, default=Path("recordings"))
     parser.add_argument("--microphone", default="default", help="Capture device name")
     parser.add_argument("--audio-backend", choices=("alsa", "pulse"), default="alsa")
@@ -271,12 +268,9 @@ def main():
         print("Required imports, commands, and model files found.")
         return 0
     args.output = args.output.resolve()
-    if any(char.isspace() for char in str(args.output)):
-        parser.error("--output must have no whitespace")
 
     import cv2
     import mediapipe as mp
-    from picamera2 import Picamera2
 
     cv2.setNumThreads(1)
     options = mp.tasks.vision.FaceDetectorOptions(
@@ -284,19 +278,12 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     with ExitStack() as resources, tempfile.TemporaryDirectory() as directory, \
             mp.tasks.vision.FaceDetector.create_from_options(options) as face_detector, \
-            Picamera2() as camera:
+            USBCamera(cv2, args.camera) as camera:
         models = visibility_models(cv2, args, face_detector, resources)
         prompts = Prompts(directory, args.speaker, args.phonation)
-        camera.configure(camera.create_video_configuration(
-            main={"size": (960, 720), "format": "YUV420"},
-            lores={"size": (WIDTH, HEIGHT), "format": "YUV420"},
-            controls={"FrameRate": 25}, buffer_count=4,
-        ))
-        camera.start()
 
         def read_frame():
-            pixels = camera.capture_array("lores")[:, :WIDTH]
-            return cv2.cvtColor(pixels, cv2.COLOR_YUV2RGB_I420)
+            return camera.read_frame((WIDTH, HEIGHT))
 
         def face_box():
             image = mp.Image(image_format=mp.ImageFormat.SRGB, data=read_frame())
@@ -323,3 +310,5 @@ if __name__ == "__main__":
         raise SystemExit(main())
     except KeyboardInterrupt:
         raise SystemExit(130)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+        raise SystemExit(str(error))

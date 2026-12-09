@@ -1,23 +1,47 @@
 # Video phonation recording
 
-Headless capture for a Raspberry Pi Zero 2 W with a CSI camera, microphone, and speaker. A stable face starts a 60-second session. Spoken prompts request fingernails, then tongue, then phonation. Each pending visibility prompt repeats every five seconds. Unfinished checks may continue past second 30. Inference stops once both pass, or when the session ends. After saving, the camera waits for the frame to clear before arming again.
+Headless capture for a Raspberry Pi 4 with a USB webcam, microphone, and speaker. A stable face starts a 60-second session. Spoken prompts request fingernails, then tongue, then phonation. Each pending visibility prompt repeats every five seconds. Unfinished checks may continue past second 30. Inference stops once both pass, or when the session ends. After saving, the camera waits for the frame to clear before arming again.
 
 Each session folder contains an audio/video Matroska recording, an uncompressed 48 kHz, 24-bit mono `audio.wav`, and a JSON file with prompt and detection times. An incomplete session means the phonation instruction did not finish playing before the deadline. Prompt sound can be picked up by the microphone. The default instruction asks for two steady “ah” sounds of 3–4 seconds each with a 1–2 second pause and can be replaced with `--phonation`.
 
-## Run
+## Setup on Raspberry Pi 4
 
-Run the dependency check in the Python environment that will run the recorder on the Pi. If using Conda, that interpreter must be able to import Picamera2 and its Raspberry Pi OS libcamera bindings. The microphone defaults to ALSA and the speaker uses ALSA. Select a PulseAudio or PipeWire-Pulse input explicitly with `--audio-backend pulse`.
+Use Raspberry Pi OS Lite Bookworm **64-bit** with its system Python 3.11. Check both the OS package architecture and Python before installing:
 
 ```bash
-python recorder.py --check
-python recorder.py --microphone default --speaker default
+dpkg --print-architecture
+/usr/bin/python3 --version
 ```
+
+Expect `arm64` and `Python 3.11.x`. The ARM64 wheels do not install on an `armhf` (32-bit) userland, even if the kernel reports `aarch64`. Use the Pi requirements file for this hardware so pip selects the documented wheel targets and matching NumPy/OpenCV versions. The Pi file pins the older MediaPipe 0.10.18 ARM64 wheel, a compatible NumPy/OpenCV pair, and the smaller LiteRT 1.2.0 wheel. The pins target Bookworm's CPython 3.11 specifically.
+
+The headless recorder opens a USB webcam through Linux V4L2. Use the Pi's system Python to create its virtual environment. Conda remains the desktop setup.
+
+```bash
+sudo apt update
+sudo xargs -a requirements-pi-apt.txt apt install -y
+/usr/bin/python3 -m venv .venv-pi
+.venv-pi/bin/python -m pip install -r requirements-pi.txt
+.venv-pi/bin/python -m pip check
+.venv-pi/bin/python setup_models.py
+.venv-pi/bin/python recorder.py --check
+v4l2-ctl --list-devices
+.venv-pi/bin/python recorder.py --camera /dev/video0 --microphone default --speaker default
+```
+
+Use the webcam's capture node from the device list if it differs from `/dev/video0`. The microphone defaults to ALSA and the speaker uses ALSA. Select a PulseAudio or PipeWire-Pulse input explicitly with `--audio-backend pulse`.
 
 Use `arecord -l` and `aplay -L` to list capture hardware and playback devices. With PulseAudio, list sources with `pactl list short sources`. Verify the selected source and speaker on the Pi. The Pi records the estimated audio start offset, which can be calibrated with `--audio-offset` after checking sync with a visible and audible clap.
 
 ## Visibility models
 
 BlazeFace still triggers the recording. The default nail check uses the 21 MediaPipe hand landmarks to look for a camera-facing back of one hand with at least two extended, in-frame fingertips. This checks the pose that exposes nails. It cannot verify individual nail pixels. The tongue check reads the tongue-out output from MediaPipe Face Mesh V2 through LiteRT. Each check requires two positive samples. The checks run at about four samples per second and only during their respective stages.
+
+On Arch Linux, install the system tools with Pacman:
+
+```bash
+sudo pacman -S --needed ffmpeg espeak-ng alsa-utils v4l-utils libglvnd portaudio
+```
 
 On the desktop, create the isolated environment with Conda, install the Python requirements, and fetch the official models:
 
@@ -29,8 +53,6 @@ python setup_models.py
 ```
 
 Optional `--nails-model` and `--tongue-model` arguments accept the original ONNX classifier format: a float32 NCHW RGB tensor of shape `1 × 3 × 160 × 160` scaled to [0, 1], with one positive-class probability as output.
-
-Picamera2 and libcamera bindings come from the Pi OS. The system also provides FFmpeg, ffprobe, eSpeak NG, and ALSA's arecord and aplay. These are outside the Python requirements file.
 
 ## Desktop preview
 

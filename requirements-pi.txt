@@ -1,0 +1,7 @@
+# Raspberry Pi OS Bookworm (64-bit ARM, system CPython 3.11).
+# Use compatible wheels and avoid building native packages on the Pi.
+--only-binary=:all:
+mediapipe==0.10.18
+numpy==1.26.4
+opencv-contrib-python==4.11.0.86
+ai-edge-litert==1.2.0
