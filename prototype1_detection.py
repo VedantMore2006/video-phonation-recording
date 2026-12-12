@@ -248,6 +248,7 @@ def run_loop(
     voice_thresh = VOICE_RMS_DBFS_THRESHOLD
     phonation_started = False
     phonation_start_t = None
+    phonation_stage_started = None
     quiet_window = deque()
     last_face_count = -1
     last_nail_count = -1
@@ -397,6 +398,7 @@ def run_loop(
                         voice_thresh = max(VOICE_RMS_DBFS_THRESHOLD, noise_floor + 8.0)
                         phonation_started = False
                         phonation_start_t = None
+                        phonation_stage_started = now
                         quiet_window.clear()
                         stage = "PHONATION"
                         print(
@@ -405,10 +407,13 @@ def run_loop(
                         )
                         print("[DEBUG][STAGE] PHONATION: Speak now, then stay silent 7s to finish.", flush=True)
 
-                # Stage 5: PHONATION (wait for voice >= adaptive threshold, then >=85% quiet over 7s)
+                # Stage 5: PHONATION (wait for voice >= adaptive threshold, >=80% quiet over 7s, or 40s hard stop)
                 elif stage == "PHONATION":
                     if voice is None:
                         print("[DEBUG][STAGE] No mic available, finishing.", flush=True)
+                        break
+                    if phonation_stage_started and now - phonation_stage_started >= 40.0:
+                        print("[DEBUG][STAGE] 40s phonation timeout reached. Finishing recording...", flush=True)
                         break
                     if voice.dbfs >= voice_thresh:
                         if not phonation_started:
@@ -421,7 +426,7 @@ def run_loop(
                             quiet_window.popleft()
                         if now - phonation_start_t >= 7.0 and quiet_window:
                             quiet_ratio = sum(1 for _, q in quiet_window if q) / len(quiet_window)
-                            if quiet_ratio >= 0.85:
+                            if quiet_ratio >= 0.80:
                                 print(
                                     f"[DEBUG][STAGE] 7s window {quiet_ratio * 100:.0f}% quiet. Finishing recording...",
                                     flush=True,
