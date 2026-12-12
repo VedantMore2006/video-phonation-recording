@@ -46,9 +46,9 @@ def default_cascade(cv2):
 
 
 def center_roi_bounds(width, height):
-    """Return (x1, y1, x2, y2) for the center 60% width (20% trimmed from each side)."""
-    x1 = round(0.20 * width)
-    x2 = round(0.80 * width)
+    """Return (x1, y1, x2, y2) for the center 70% width (15% trimmed from each side)."""
+    x1 = round(0.15 * width)
+    x2 = round(0.85 * width)
     return x1, 0, x2, height
 
 
