@@ -441,7 +441,7 @@ def run_loop(
                         )
                         print("[DEBUG][STAGE] PHONATION: Speak now, then stay silent 7s to finish.", flush=True)
 
-                # Stage 5: PHONATION (Priority 1: >=80% quiet over 7s or 40s cap; Priority 2: 35 no-face frames)
+                # Stage 5: PHONATION (Priority 1: >=80% quiet over 7s or 45s cap; Priority 2: 35 no-face frames after 35s)
                 elif stage == "PHONATION":
                     if voice is None:
                         print("[DEBUG][STAGE] No mic available, finishing session.", flush=True)
@@ -449,8 +449,8 @@ def run_loop(
                         no_face_frames = 0
                         stage = "STEP_OUT"
                         print("[DEBUG][STAGE] STEP_OUT: Please step out of the frame for the next session.", flush=True)
-                    elif phonation_stage_started and now - phonation_stage_started >= 40.0:
-                        print("[DEBUG][STAGE] 40s phonation timeout reached. Saving in background...", flush=True)
+                    elif phonation_stage_started and now - phonation_stage_started >= 45.0:
+                        print("[DEBUG][STAGE] 45s phonation timeout reached. Saving in background...", flush=True)
                         finish_session_async()
                         no_face_frames = 0
                         stage = "STEP_OUT"
@@ -460,8 +460,12 @@ def run_loop(
                             phonation_no_face_frames += 1
                         else:
                             phonation_no_face_frames = 0
-                        if phonation_no_face_frames >= 35:
-                            print("[DEBUG][STAGE] Subject left frame (35 frames). Saving in background...", flush=True)
+                        if (
+                            phonation_stage_started
+                            and now - phonation_stage_started >= 35.0
+                            and phonation_no_face_frames >= 35
+                        ):
+                            print("[DEBUG][STAGE] Subject left frame after 35s. Saving in background...", flush=True)
                             finish_session_async()
                             no_face_frames = 0
                             stage = "STEP_OUT"
