@@ -463,8 +463,10 @@ def main():
     if cascade.empty():
         parser.exit(1, f"Could not load face cascade {cascade_file}\n")
 
-    tongue_net = cv2.dnn.readNetFromONNX(str(tongue_model_path()))
-    nail_net = cv2.dnn.readNetFromONNX(str(nail_model_path()))
+    local_tongue = ROOT / "models" / "student.onnx"
+    local_nail = ROOT / "models" / "nail_detector.onnx"
+    tongue_net = cv2.dnn.readNetFromONNX(str(local_tongue if local_tongue.is_file() else tongue_model_path()))
+    nail_net = cv2.dnn.readNetFromONNX(str(local_nail if local_nail.is_file() else nail_model_path()))
     mic_dev = discover_microphone(args.mic)
 
     camera = cv2.VideoCapture(args.camera, cv2.CAP_V4L2)
