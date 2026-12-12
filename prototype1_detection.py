@@ -7,6 +7,7 @@ from datetime import datetime
 import math
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -100,11 +101,30 @@ class ResourceLogger:
 
 
 def discover_microphone(preferred=None):
-    """Run 3-5 lightweight checks to find a working ALSA microphone."""
+    """Discover ALSA capture devices from `arecord -l` and test up to 5 candidates."""
     candidates = []
     if preferred:
         candidates.append(preferred)
-    candidates.extend(["default", "plughw:0,0", "plughw:1,0", "hw:0,0"])
+
+    try:
+        listed = subprocess.run(
+            ["arecord", "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=3,
+        )
+        if listed.returncode == 0:
+            usb_devs, other_devs = [], []
+            for line in listed.stdout.splitlines():
+                m = re.search(r"card (\d+):.*?device (\d+):", line)
+                if m:
+                    dev = f"plughw:{m.group(1)},{m.group(2)}"
+                    if "usb" in line.lower() or int(m.group(1)) > 0:
+                        usb_devs.append(dev)
+                    else:
+                        other_devs.append(dev)
+            candidates.extend(usb_devs + other_devs)
+    except Exception as exc:
+        print(f"[DEBUG][MIC] arecord -l failed: {exc}", flush=True)
+
+    candidates.extend(["default", "plughw:0,0", "plughw:1,0", "plughw:2,0"])
     seen = set()
     candidates = [c for c in candidates if not (c in seen or seen.add(c))][:5]
 
