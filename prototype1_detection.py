@@ -29,12 +29,12 @@ WINDOW = "Prototype 1: Guided Recorder"
 CASCADE_NAME = "haarcascade_frontalface_default.xml"
 SYSTEM_CASCADE = Path("/usr/share/opencv4/haarcascades") / CASCADE_NAME
 
-FACE_INTERVAL = 0.10
-TONGUE_INTERVAL = 0.25
-NAIL_INTERVAL = 0.25
+FACE_INTERVAL = 0.20
+TONGUE_INTERVAL = 0.30
+NAIL_INTERVAL = 0.30
 
-AUDIO_RATE = 16000
-AUDIO_CHUNK_SAMPLES = 1600  # 100 ms
+AUDIO_RATE = 48000
+AUDIO_CHUNK_SAMPLES = 4800  # 100 ms
 VOICE_RMS_DBFS_THRESHOLD = -40.0
 
 
@@ -329,9 +329,11 @@ def run_loop(
                         else:
                             print("[DEBUG][FACE] Face not detected", flush=True)
 
-                # Write raw frame if recording has started
+                # Write center 70% ROI frame if recording has started
                 if writer is not None:
-                    writer.write(frame)
+                    h, w = frame.shape[:2]
+                    rx1, ry1, rx2, ry2 = center_roi_bounds(w, h)
+                    writer.write(frame[ry1:ry2, rx1:rx2])
                     frames_written += 1
 
                 # Stage 1: WAIT_FACE (stabilize 1.5s, then start recording + NAILS)
@@ -341,8 +343,9 @@ def run_loop(
                             face_stable_since = now
                         elif now - face_stable_since >= 1.5:
                             h, w = frame.shape[:2]
+                            rx1, ry1, rx2, ry2 = center_roi_bounds(w, h)
                             fourcc = cv2.VideoWriter_fourcc(*"MJPG")
-                            writer = cv2.VideoWriter(str(temp_vid), fourcc, 30.0, (w, h))
+                            writer = cv2.VideoWriter(str(temp_vid), fourcc, 30.0, (rx2 - rx1, ry2 - ry1))
                             rec_started_at = now
                             frames_written = 0
                             if mic_dev:
@@ -565,6 +568,8 @@ def run_loop(
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--camera", default="/dev/video0", help="Linux webcam device path")
+    parser.add_argument("--width", type=int, default=1280, help="Capture width (default: 1280)")
+    parser.add_argument("--height", type=int, default=720, help="Capture height (default: 720)")
     parser.add_argument("--mic", help="Preferred ALSA microphone device")
     parser.add_argument("--out-dir", type=Path, default=ROOT / "recordings", help="Output MKV directory")
     parser.add_argument("--cascade", type=Path, help="Override frontal-face cascade XML")
@@ -602,8 +607,9 @@ def main():
     try:
         if not camera.isOpened():
             raise RuntimeError(f"Could not open webcam {args.camera}.")
-        camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        camera.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
+        camera.set(cv2.CAP_PROP_FRAME_WIDTH, args.width)
+        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
         camera.set(cv2.CAP_PROP_FPS, 30)
         camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         if preview:
