@@ -250,6 +250,7 @@ def run_loop(
     phonation_started = False
     phonation_start_t = None
     phonation_stage_started = None
+    phonation_no_face_frames = 0
     quiet_window = deque()
     last_face_count = -1
     last_nail_count = -1
@@ -431,6 +432,7 @@ def run_loop(
                         phonation_started = False
                         phonation_start_t = None
                         phonation_stage_started = now
+                        phonation_no_face_frames = 0
                         quiet_window.clear()
                         stage = "PHONATION"
                         print(
@@ -439,7 +441,7 @@ def run_loop(
                         )
                         print("[DEBUG][STAGE] PHONATION: Speak now, then stay silent 7s to finish.", flush=True)
 
-                # Stage 5: PHONATION (wait for voice >= adaptive threshold, >=80% quiet over 7s, or 40s hard stop)
+                # Stage 5: PHONATION (Priority 1: >=80% quiet over 7s or 40s cap; Priority 2: 35 no-face frames)
                 elif stage == "PHONATION":
                     if voice is None:
                         print("[DEBUG][STAGE] No mic available, finishing session.", flush=True)
@@ -454,6 +456,17 @@ def run_loop(
                         stage = "STEP_OUT"
                         print("[DEBUG][STAGE] STEP_OUT: Please step out of the frame for the next session.", flush=True)
                     else:
+                        if len(faces) == 0:
+                            phonation_no_face_frames += 1
+                        else:
+                            phonation_no_face_frames = 0
+                        if phonation_no_face_frames >= 35:
+                            print("[DEBUG][STAGE] Subject left frame (35 frames). Saving in background...", flush=True)
+                            finish_session_async()
+                            no_face_frames = 0
+                            stage = "STEP_OUT"
+                            print("[DEBUG][STAGE] STEP_OUT: Please step out of the frame for the next session.", flush=True)
+                            continue
                         if voice.dbfs >= voice_thresh:
                             if not phonation_started:
                                 phonation_started = True
