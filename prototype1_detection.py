@@ -149,13 +149,15 @@ def discover_microphone(preferred=None):
 
 
 class VoiceMonitor:
-    """Low-CPU, low-RAM background ALSA RMS dBFS monitor + WAV recorder."""
+    """Low-CPU, low-RAM background ALSA RMS dBFS + autocorrelation voicing monitor."""
 
-    def __init__(self, device, wav_out):
+    def __init__(self, device, wav_out=None):
         self.device = device
         self.wav_out = wav_out
         self.dbfs = -100.0
+        self.voicing_corr = 0.0
         self.active = False
+        self.voiced = False
         self._stop = threading.Event()
         self._proc = None
         self._thread = None
@@ -170,31 +172,54 @@ class VoiceMonitor:
         self._thread.start()
         print(f"[DEBUG][VOICE] Started stream on '{self.device}' @ {AUDIO_RATE} Hz", flush=True)
 
+    @staticmethod
+    def _voicing_corr(samples):
+        # Downsample 48 kHz -> 12 kHz for ultra-fast 80-350 Hz pitch autocorrelation
+        ds = samples[::4]
+        ds = ds - np.mean(ds)
+        energy = float(np.dot(ds, ds))
+        if energy <= 1e-6:
+            return 0.0
+        n = len(ds)
+        best = 0.0
+        for lag in range(34, min(151, n // 2)):
+            c = float(np.dot(ds[:n - lag], ds[lag:])) / energy
+            if c > best:
+                best = c
+        return best
+
     def _read_loop(self):
         chunk_bytes = AUDIO_CHUNK_SAMPLES * 2
-        wav_file = wave.open(str(self.wav_out), "wb")
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(2)
-        wav_file.setframerate(AUDIO_RATE)
+        wav_file = None
+        if self.wav_out:
+            wav_file = wave.open(str(self.wav_out), "wb")
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(AUDIO_RATE)
         try:
             while not self._stop.is_set() and self._proc.poll() is None:
                 data = self._proc.stdout.read(chunk_bytes)
                 if not data:
                     break
-                wav_file.writeframes(data)
+                if wav_file:
+                    wav_file.writeframes(data)
                 samples = np.frombuffer(data, dtype=np.int16).astype(np.float32)
                 if samples.size == 0:
                     continue
                 rms = float(np.sqrt(np.mean(samples * samples)))
                 dbfs = 20.0 * math.log10(max(rms, 1e-6) / 32768.0)
+                corr = self._voicing_corr(samples) if dbfs >= -55.0 else 0.0
                 self.dbfs = dbfs
+                self.voicing_corr = corr
                 was_active = self.active
                 self.active = dbfs >= VOICE_RMS_DBFS_THRESHOLD
+                self.voiced = self.active and (corr >= 0.45)
                 if self.active != was_active:
                     state = "ACTIVE" if self.active else "QUIET"
-                    print(f"[DEBUG][VOICE] {state} ({dbfs:.1f} dBFS)", flush=True)
+                    print(f"[DEBUG][VOICE] {state} ({dbfs:.1f} dBFS, corr={corr:.2f})", flush=True)
         finally:
-            wav_file.close()
+            if wav_file:
+                wav_file.close()
 
     def stop(self):
         self._stop.set()
@@ -471,11 +496,14 @@ def run_loop(
                             stage = "STEP_OUT"
                             print("[DEBUG][STAGE] STEP_OUT: Please step out of the frame for the next session.", flush=True)
                             continue
-                        if voice.dbfs >= voice_thresh:
+                        if voice.dbfs >= voice_thresh and voice.voicing_corr >= 0.45:
                             if not phonation_started:
                                 phonation_started = True
                                 phonation_start_t = now
-                                print("[DEBUG][VOICE] Phonation detected.", flush=True)
+                                print(
+                                    f"[DEBUG][VOICE] Phonation detected ({voice.dbfs:.1f} dBFS, corr={voice.voicing_corr:.2f}).",
+                                    flush=True,
+                                )
                         if phonation_started:
                             quiet_window.append((now, voice.dbfs < voice_thresh))
                             while quiet_window and now - quiet_window[0][0] > 7.0:
@@ -595,7 +623,38 @@ def main():
     parser.add_argument("--tongue-threshold", type=float, default=0.90)
     parser.add_argument("--nail-threshold", type=float, default=0.35)
     parser.add_argument("--headless", action="store_true", help="Run without a preview window")
+    parser.add_argument("--only-phonation-test", action="store_true", help="Audio-only headless phonation test")
     args = parser.parse_args()
+
+    if args.only_phonation_test:
+        mic_dev = discover_microphone(args.mic)
+        if not mic_dev:
+            parser.exit(1, "No working microphone found for --only-phonation-test.\n")
+        voice = VoiceMonitor(mic_dev, None)
+        voice.start()
+        try:
+            print("[DEBUG][TEST] Measuring 3s room noise baseline (stay quiet)...", flush=True)
+            t0 = monotonic()
+            samples = []
+            while monotonic() - t0 < 3.0:
+                samples.append(voice.dbfs)
+                threading.Event().wait(0.1)
+            noise_floor = float(np.median(samples))
+            thresh = max(VOICE_RMS_DBFS_THRESHOLD, noise_floor + 8.0)
+            print(f"[DEBUG][TEST] Baseline={noise_floor:.1f} dBFS -> threshold={thresh:.1f} dBFS. Speak now (Ctrl+C to stop)...", flush=True)
+            last_voiced = None
+            while True:
+                is_voiced = (voice.dbfs >= thresh) and (voice.voicing_corr >= 0.45)
+                if is_voiced != last_voiced:
+                    last_voiced = is_voiced
+                    tag = "VOICED" if is_voiced else "QUIET/NOISE"
+                    print(f"[DEBUG][PHONATION] {tag} | {voice.dbfs:.1f} dBFS | corr={voice.voicing_corr:.2f}", flush=True)
+                threading.Event().wait(0.1)
+        except KeyboardInterrupt:
+            print("\nStopped.", flush=True)
+        finally:
+            voice.stop()
+        return
 
     preview = not args.headless
     if preview:
