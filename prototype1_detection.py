@@ -373,43 +373,15 @@ def run_loop(
                         crop = frame[top:top + side, left:left + side].copy()
                         pending_nail = worker.submit(detect_nails, cv2, nail_net, crop, nail_thresh)
 
-                    if len(nail_dets) >= 6:
+                    if len(nail_dets) >= 4:
                         if nail_stable_since is None:
                             nail_stable_since = now
                         elif now - nail_stable_since >= 2.0:
                             nail_dets = []
                             nail_stable_since = None
                             last_nail_count = -1
-                            stage = "THUMBS_2"
-                            print("[DEBUG][STAGE] THUMBS_2: 8 nails passed! Now show both thumbnails for 2s.", flush=True)
-                    else:
-                        nail_stable_since = None
-
-                # Stage 2b: THUMBS_2 (require >= 2 thumbnails held for 2.0s, then stop nail detection)
-                elif stage == "THUMBS_2":
-                    h, w = frame.shape[:2]
-                    rx1, ry1, rx2, ry2 = center_roi_bounds(w, h)
-                    side = round(0.85 * min(rx2 - rx1, ry2 - ry1))
-                    left, top = rx1 + ((rx2 - rx1) - side) // 2, (h - side) // 2
-                    if pending_nail is not None and pending_nail.done():
-                        nail_dets = pending_nail.result()
-                        pending_nail = None
-                        if len(nail_dets) != last_nail_count:
-                            last_nail_count = len(nail_dets)
-                            print(f"[DEBUG][THUMBS_2] Thumbnails detected: {last_nail_count}/2", flush=True)
-                    if pending_nail is None and now >= next_nail:
-                        next_nail = now + NAIL_INTERVAL
-                        crop = frame[top:top + side, left:left + side].copy()
-                        pending_nail = worker.submit(detect_nails, cv2, nail_net, crop, nail_thresh)
-
-                    if len(nail_dets) >= 2:
-                        if nail_stable_since is None:
-                            nail_stable_since = now
-                        elif now - nail_stable_since >= 2.0:
-                            nail_dets = []
-                            nail_stable_since = None
                             stage = "TONGUE"
-                            print("[DEBUG][STAGE] TONGUE: Thumbnails passed! Show your tongue for 2s.", flush=True)
+                            print("[DEBUG][STAGE] TONGUE: Nails passed! Show your tongue for 2s.", flush=True)
                     else:
                         nail_stable_since = None
 
@@ -535,11 +507,10 @@ def run_loop(
                 for fx, fy, fw, fh in faces:
                     cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), green, 2)
 
-                if stage in ("NAILS_8", "THUMBS_2"):
+                if stage == "NAILS_8":
                     side = round(0.85 * min(rx2 - rx1, ry2 - ry1))
                     left, top = rx1 + ((rx2 - rx1) - side) // 2, (h - side) // 2
-                    req = 6 if stage == "NAILS_8" else 2
-                    gcol = green if len(nail_dets) >= req else (200, 200, 200)
+                    gcol = green if len(nail_dets) >= 4 else (200, 200, 200)
                     cv2.rectangle(frame, (left, top), (left + side, top + side), gcol, 2)
                     for (nx, ny, nw, nh), _ in nail_dets:
                         cv2.rectangle(frame, (left + nx, top + ny), (left + nx + nw, top + ny + nh), green, 2)
@@ -551,8 +522,7 @@ def run_loop(
                 )
                 prompts = {
                     "WAIT_FACE": "Look at the camera to start recording...",
-                    "NAILS_8": f"Show 8 fingernails for 2s ({len(nail_dets)}/6+)",
-                    "THUMBS_2": f"Show 2 thumbnails for 2s ({len(nail_dets)}/2)",
+                    "NAILS_8": f"Show 8 fingernails for 2s ({len(nail_dets)}/4+)",
                     "TONGUE": f"Show tongue >= {tongue_thresh:.2f} for 2s (now: {t_score:.2f})" if t_score else "Show your tongue for 2s",
                     "NOISE_BASELINE": f"Measuring room noise 3s ({voice.dbfs:.1f} dBFS)" if voice else "No mic",
                     "PHONATION": f"Speak (>{voice_thresh:.1f} dBFS), then 7s silence ({voice.dbfs:.1f} dBFS)" if voice else "No mic",
