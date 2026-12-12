@@ -1,0 +1,494 @@
+"""Prototype 1: Guided Face -> Nails -> Tongue -> Phonation MKV recorder with CPU/RAM logging."""
+
+import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import threading
+import wave
+from time import monotonic
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "OpenCV_setup" / "tongue_experiment"))
+sys.path.insert(0, str(ROOT / "OpenCV_setup" / "nail_experiment"))
+
+from detect_nails import MIN_NAILS, detect_nails, model_path as nail_model_path  # noqa: E402
+from tongue_model import cached_model as tongue_model_path, prepare_input, tongue_score  # noqa: E402
+
+
+WINDOW = "Prototype 1: Guided Recorder"
+CASCADE_NAME = "haarcascade_frontalface_default.xml"
+SYSTEM_CASCADE = Path("/usr/share/opencv4/haarcascades") / CASCADE_NAME
+
+FACE_INTERVAL = 0.10
+TONGUE_INTERVAL = 0.25
+NAIL_INTERVAL = 0.25
+
+AUDIO_RATE = 16000
+AUDIO_CHUNK_SAMPLES = 1600  # 100 ms
+VOICE_RMS_DBFS_THRESHOLD = -40.0
+
+
+def default_cascade(cv2):
+    if SYSTEM_CASCADE.is_file():
+        return SYSTEM_CASCADE
+    if hasattr(cv2, "data"):
+        return Path(cv2.data.haarcascades) / CASCADE_NAME
+    return SYSTEM_CASCADE
+
+
+def detect_faces(cv2, cascade, frame):
+    height, width = frame.shape[:2]
+    scale = min(320 / width, 240 / height, 1.0)
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    if scale < 1.0:
+        gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    faces = cascade.detectMultiScale(
+        cv2.equalizeHist(gray), scaleFactor=1.2, minNeighbors=5, minSize=(40, 40),
+    )
+    return [tuple(round(v / scale) for v in face) for face in faces]
+
+
+class ResourceLogger:
+    """Lightweight /proc-based CPU and RAM logger (no external deps)."""
+
+    def __init__(self, interval=2.0):
+        self.interval = interval
+        self._last_wall = monotonic()
+        self._last_cpu = sum(os.times()[:2])
+        self._next_log = self._last_wall + interval
+        self.page_size = os.sysconf("SC_PAGE_SIZE")
+
+    def ram_mb(self):
+        try:
+            with open("/proc/self/statm", "r") as f:
+                rss_pages = int(f.read().split()[1])
+            return (rss_pages * self.page_size) / (1024 * 1024)
+        except Exception:
+            return 0.0
+
+    def maybe_log(self, stage):
+        now = monotonic()
+        if now < self._next_log:
+            return
+        self._next_log = now + self.interval
+        cpu_now = sum(os.times()[:2])
+        dt_wall = max(now - self._last_wall, 1e-6)
+        cpu_pct = ((cpu_now - self._last_cpu) / dt_wall) * 100.0
+        self._last_wall = now
+        self._last_cpu = cpu_now
+        print(f"[DEBUG][PERF][{stage}] CPU: {cpu_pct:.1f}% | RAM: {self.ram_mb():.1f} MB", flush=True)
+
+
+def discover_microphone(preferred=None):
+    """Run 3-5 lightweight checks to find a working ALSA microphone."""
+    candidates = []
+    if preferred:
+        candidates.append(preferred)
+    candidates.extend(["default", "plughw:0,0", "plughw:1,0", "hw:0,0"])
+    seen = set()
+    candidates = [c for c in candidates if not (c in seen or seen.add(c))][:5]
+
+    print(f"[DEBUG][MIC] Running {len(candidates)} microphone checks...", flush=True)
+    for idx, dev in enumerate(candidates, 1):
+        cmd = [
+            "arecord", "-q", "-D", dev, "-t", "raw",
+            "-f", "S16_LE", "-r", str(AUDIO_RATE), "-c", "1", "-d", "1",
+        ]
+        try:
+            proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=3)
+            if proc.returncode == 0 and len(proc.stdout) > 0:
+                print(f"[DEBUG][MIC] Check {idx}/{len(candidates)} PASSED: '{dev}'", flush=True)
+                return dev
+            err = proc.stderr.decode(errors="ignore").strip().splitlines()[:1]
+            print(f"[DEBUG][MIC] Check {idx}/{len(candidates)} failed: '{dev}' ({err})", flush=True)
+        except Exception as exc:
+            print(f"[DEBUG][MIC] Check {idx}/{len(candidates)} error: '{dev}' ({exc})", flush=True)
+
+    print("[DEBUG][MIC] No working microphone found. Continuing without voice.", flush=True)
+    return None
+
+
+class VoiceMonitor:
+    """Low-CPU, low-RAM background ALSA RMS dBFS monitor + WAV recorder."""
+
+    def __init__(self, device, wav_out):
+        self.device = device
+        self.wav_out = wav_out
+        self.dbfs = -100.0
+        self.active = False
+        self._stop = threading.Event()
+        self._proc = None
+        self._thread = None
+
+    def start(self):
+        cmd = [
+            "arecord", "-q", "-D", self.device, "-t", "raw",
+            "-f", "S16_LE", "-r", str(AUDIO_RATE), "-c", "1",
+        ]
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        self._thread = threading.Thread(target=self._read_loop, daemon=True)
+        self._thread.start()
+        print(f"[DEBUG][VOICE] Started stream on '{self.device}' @ {AUDIO_RATE} Hz", flush=True)
+
+    def _read_loop(self):
+        chunk_bytes = AUDIO_CHUNK_SAMPLES * 2
+        wav_file = wave.open(str(self.wav_out), "wb")
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(AUDIO_RATE)
+        try:
+            while not self._stop.is_set() and self._proc.poll() is None:
+                data = self._proc.stdout.read(chunk_bytes)
+                if not data:
+                    break
+                wav_file.writeframes(data)
+                samples = np.frombuffer(data, dtype=np.int16).astype(np.float32)
+                if samples.size == 0:
+                    continue
+                rms = float(np.sqrt(np.mean(samples * samples)))
+                dbfs = 20.0 * math.log10(max(rms, 1e-6) / 32768.0)
+                self.dbfs = dbfs
+                was_active = self.active
+                self.active = dbfs >= VOICE_RMS_DBFS_THRESHOLD
+                if self.active != was_active:
+                    state = "ACTIVE" if self.active else "QUIET"
+                    print(f"[DEBUG][VOICE] {state} ({dbfs:.1f} dBFS)", flush=True)
+        finally:
+            wav_file.close()
+
+    def stop(self):
+        self._stop.set()
+        if self._proc and self._proc.poll() is None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+        if self._thread:
+            self._thread.join(timeout=2)
+
+
+def mux_to_mkv(video_path, audio_path, mkv_out):
+    if audio_path and audio_path.exists():
+        cmd = [
+            "ffmpeg", "-y", "-nostats", "-loglevel", "error",
+            "-i", str(video_path), "-i", str(audio_path),
+            "-c:v", "copy", "-c:a", "flac", str(mkv_out),
+        ]
+    else:
+        cmd = [
+            "ffmpeg", "-y", "-nostats", "-loglevel", "error",
+            "-i", str(video_path), "-c:v", "copy", str(mkv_out),
+        ]
+    subprocess.run(cmd, check=True)
+    video_path.unlink(missing_ok=True)
+    if audio_path:
+        audio_path.unlink(missing_ok=True)
+    print(f"[DEBUG][SAVE] Saved MKV recording to {mkv_out}", flush=True)
+
+
+def run_loop(
+    cv2, camera, cascade, tongue_net, nail_net,
+    tongue_thresh, nail_thresh, mic_dev, out_dir, preview,
+):
+    can_check_window = preview and getattr(cv2, "currentUIFramework", lambda: "")() != "WAYLAND"
+    swaymsg = shutil.which("swaymsg") if preview and os.environ.get("SWAYSOCK") else None
+    float_attempts = 10 if swaymsg else 0
+
+    perf = ResourceLogger(interval=2.0)
+    stage = "WAIT_FACE"
+    face_stable_since = None
+    nail_stable_since = None
+    tongue_stable_since = None
+    baseline_since = None
+    baseline_samples = []
+    voice_thresh = VOICE_RMS_DBFS_THRESHOLD
+    phonation_started = False
+    phonation_start_t = None
+    quiet_window = deque()
+
+    next_face = next_tongue = next_nail = 0.0
+    faces = []
+    t_score = None
+    nail_dets = []
+    pending_tongue = pending_nail = None
+    discard_tongue = False
+    fps = 0.0
+    last_t = monotonic()
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    temp_vid = out_dir / f".tmp_{stamp}.avi"
+    temp_wav = out_dir / f".tmp_{stamp}.wav"
+    final_mkv = out_dir / f"prototype1_{stamp}.mkv"
+
+    writer = None
+    voice = None
+
+    print("[DEBUG][STAGE] WAIT_FACE: Waiting for a stable face...", flush=True)
+
+    with ThreadPoolExecutor(max_workers=2) as worker:
+        try:
+            while True:
+                ok, frame = camera.read()
+                if not ok or frame is None:
+                    raise RuntimeError("Could not read a frame from the webcam.")
+
+                now = monotonic()
+                dt = now - last_t
+                last_t = now
+                if dt > 0:
+                    fps = 0.9 * fps + 0.1 * (1.0 / dt) if fps > 0 else (1.0 / dt)
+
+                perf.maybe_log(stage)
+
+                # Face detection runs continuously for the whole video
+                if now >= next_face:
+                    next_face = now + FACE_INTERVAL
+                    faces = detect_faces(cv2, cascade, frame)
+
+                # Write raw frame if recording has started
+                if writer is not None:
+                    writer.write(frame)
+
+                # Stage 1: WAIT_FACE (stabilize 1.5s, then start recording + NAILS)
+                if stage == "WAIT_FACE":
+                    if len(faces) == 1:
+                        if face_stable_since is None:
+                            face_stable_since = now
+                        elif now - face_stable_since >= 1.5:
+                            h, w = frame.shape[:2]
+                            fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+                            writer = cv2.VideoWriter(str(temp_vid), fourcc, 30.0, (w, h))
+                            if mic_dev:
+                                voice = VoiceMonitor(mic_dev, temp_wav)
+                                voice.start()
+                            stage = "NAILS"
+                            print("[DEBUG][STAGE] NAILS: Recording started. Show the back of your hand / nails.", flush=True)
+                    else:
+                        face_stable_since = None
+
+                # Stage 2: NAILS (stop nail detection once >=2 nails held for 1.0s)
+                elif stage == "NAILS":
+                    h, w = frame.shape[:2]
+                    side = round(0.85 * min(w, h))
+                    left, top = (w - side) // 2, (h - side) // 2
+                    if pending_nail is not None and pending_nail.done():
+                        nail_dets = pending_nail.result()
+                        pending_nail = None
+                    if pending_nail is None and now >= next_nail:
+                        next_nail = now + NAIL_INTERVAL
+                        crop = frame[top:top + side, left:left + side].copy()
+                        pending_nail = worker.submit(detect_nails, cv2, nail_net, crop, nail_thresh)
+
+                    if len(nail_dets) >= MIN_NAILS:
+                        if nail_stable_since is None:
+                            nail_stable_since = now
+                        elif now - nail_stable_since >= 1.0:
+                            nail_dets = []
+                            stage = "TONGUE"
+                            print("[DEBUG][STAGE] TONGUE: Nails passed! Show your tongue for 2 seconds.", flush=True)
+                    else:
+                        nail_stable_since = None
+
+                # Stage 3: TONGUE (require >= 0.90 held for 2.0s, then stop tongue detection)
+                elif stage == "TONGUE":
+                    if len(faces) != 1:
+                        t_score = None
+                        discard_tongue = True
+                    if pending_tongue is not None and pending_tongue.done():
+                        res = pending_tongue.result()
+                        pending_tongue = None
+                        if not discard_tongue:
+                            t_score = res
+                    if len(faces) == 1 and pending_tongue is None and now >= next_tongue:
+                        next_tongue = now + TONGUE_INTERVAL
+                        discard_tongue = False
+                        pending_tongue = worker.submit(tongue_score, tongue_net, prepare_input(cv2, frame, faces[0]))
+
+                    if t_score is not None and t_score >= tongue_thresh:
+                        if tongue_stable_since is None:
+                            tongue_stable_since = now
+                        elif now - tongue_stable_since >= 2.0:
+                            t_score = None
+                            baseline_since = now
+                            baseline_samples = []
+                            stage = "NOISE_BASELINE"
+                            print("[DEBUG][STAGE] NOISE_BASELINE: Measuring room noise for 3s (stay quiet)...", flush=True)
+                    else:
+                        tongue_stable_since = None
+
+                # Stage 4: NOISE_BASELINE (3s room noise measurement -> adaptive threshold)
+                elif stage == "NOISE_BASELINE":
+                    if voice is None:
+                        print("[DEBUG][STAGE] No mic available, finishing.", flush=True)
+                        break
+                    baseline_samples.append(voice.dbfs)
+                    if now - baseline_since >= 3.0:
+                        noise_floor = float(np.median(baseline_samples))
+                        voice_thresh = max(VOICE_RMS_DBFS_THRESHOLD, noise_floor + 8.0)
+                        phonation_started = False
+                        phonation_start_t = None
+                        quiet_window.clear()
+                        stage = "PHONATION"
+                        print(
+                            f"[DEBUG][VOICE] Room baseline={noise_floor:.1f} dBFS -> adaptive threshold={voice_thresh:.1f} dBFS",
+                            flush=True,
+                        )
+                        print("[DEBUG][STAGE] PHONATION: Speak now, then stay silent 7s to finish.", flush=True)
+
+                # Stage 5: PHONATION (wait for voice >= adaptive threshold, then >=85% quiet over 7s)
+                elif stage == "PHONATION":
+                    if voice is None:
+                        print("[DEBUG][STAGE] No mic available, finishing.", flush=True)
+                        break
+                    if voice.dbfs >= voice_thresh:
+                        if not phonation_started:
+                            phonation_started = True
+                            phonation_start_t = now
+                            print("[DEBUG][VOICE] Phonation detected.", flush=True)
+                    if phonation_started:
+                        quiet_window.append((now, voice.dbfs < voice_thresh))
+                        while quiet_window and now - quiet_window[0][0] > 7.0:
+                            quiet_window.popleft()
+                        if now - phonation_start_t >= 7.0 and quiet_window:
+                            quiet_ratio = sum(1 for _, q in quiet_window if q) / len(quiet_window)
+                            if quiet_ratio >= 0.85:
+                                print(
+                                    f"[DEBUG][STAGE] 7s window {quiet_ratio * 100:.0f}% quiet. Finishing recording...",
+                                    flush=True,
+                                )
+                                break
+
+                if not preview:
+                    continue
+
+                green = (110, 232, 120)
+                white = (235, 235, 235)
+                for fx, fy, fw, fh in faces:
+                    cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), green, 2)
+
+                if stage == "NAILS":
+                    h, w = frame.shape[:2]
+                    side = round(0.85 * min(w, h))
+                    left, top = (w - side) // 2, (h - side) // 2
+                    gcol = green if len(nail_dets) >= MIN_NAILS else (200, 200, 200)
+                    cv2.rectangle(frame, (left, top), (left + side, top + side), gcol, 2)
+                    for (nx, ny, nw, nh), _ in nail_dets:
+                        cv2.rectangle(frame, (left + nx, top + ny), (left + nx + nw, top + ny + nh), green, 2)
+
+                cv2.rectangle(frame, (8, 8), (460, 92), (23, 23, 23), -1)
+                cv2.putText(
+                    frame, f"Stage: {stage}  |  {fps:.1f} FPS  |  RAM: {perf.ram_mb():.0f} MB",
+                    (16, 32), cv2.FONT_HERSHEY_SIMPLEX, 0.52, green, 1, cv2.LINE_AA,
+                )
+                prompts = {
+                    "WAIT_FACE": "Look at the camera to start recording...",
+                    "NAILS": f"Show back of hand / nails ({len(nail_dets)}/{MIN_NAILS})",
+                    "TONGUE": f"Show tongue >= {tongue_thresh:.2f} for 2s (now: {t_score:.2f})" if t_score else "Show your tongue for 2s",
+                    "NOISE_BASELINE": f"Measuring room noise 3s ({voice.dbfs:.1f} dBFS)" if voice else "No mic",
+                    "PHONATION": f"Speak (>{voice_thresh:.1f} dBFS), then 7s silence ({voice.dbfs:.1f} dBFS)" if voice else "No mic",
+                }
+                cv2.putText(
+                    frame, prompts[stage], (16, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.48, white, 1, cv2.LINE_AA,
+                )
+                cv2.putText(
+                    frame, "Q / Esc to quit", (16, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.40, (170, 170, 170), 1, cv2.LINE_AA,
+                )
+
+                cv2.imshow(WINDOW, frame)
+                if cv2.waitKey(1) & 0xFF in (ord("q"), ord("Q"), 27):
+                    break
+
+                if float_attempts:
+                    rule = (
+                        f'[pid={os.getpid()} title="^{WINDOW}$"] floating enable, '
+                        "resize set 800 px 600 px, move position center"
+                    )
+                    result = subprocess.run([swaymsg, "-q", rule], capture_output=True)
+                    float_attempts = float_attempts - 1 if result.returncode else 0
+
+                if can_check_window:
+                    try:
+                        if cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
+                            break
+                    except cv2.error as exc:
+                        if exc.code != cv2.Error.StsNullPtr:
+                            raise
+                        break
+        finally:
+            if voice:
+                voice.stop()
+            if writer:
+                writer.release()
+                mux_to_mkv(temp_vid, temp_wav if mic_dev else None, final_mkv)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--camera", default="/dev/video0", help="Linux webcam device path")
+    parser.add_argument("--mic", help="Preferred ALSA microphone device")
+    parser.add_argument("--out-dir", type=Path, default=ROOT / "recordings", help="Output MKV directory")
+    parser.add_argument("--cascade", type=Path, help="Override frontal-face cascade XML")
+    parser.add_argument("--tongue-threshold", type=float, default=0.90)
+    parser.add_argument("--nail-threshold", type=float, default=0.35)
+    parser.add_argument("--headless", action="store_true", help="Run without a preview window")
+    args = parser.parse_args()
+
+    preview = not args.headless
+    if preview:
+        display = os.environ.get("DISPLAY")
+        wayland = os.environ.get("WAYLAND_DISPLAY")
+        if not (display or wayland):
+            parser.error("Preview requires a desktop display. Use --headless to run without it.")
+        platform = os.environ.get("QT_QPA_PLATFORM")
+        if display and wayland and platform in (None, "", "wayland", "wayland-egl"):
+            os.environ["QT_QPA_PLATFORM"] = f"{platform or 'wayland'};xcb"
+
+    import cv2
+
+    cv2.setNumThreads(1)
+    print("[DEBUG][INIT] Loading Haar cascade and ONNX models...", flush=True)
+    cascade_file = args.cascade or default_cascade(cv2)
+    cascade = cv2.CascadeClassifier(str(cascade_file))
+    if cascade.empty():
+        parser.exit(1, f"Could not load face cascade {cascade_file}\n")
+
+    tongue_net = cv2.dnn.readNetFromONNX(str(tongue_model_path()))
+    nail_net = cv2.dnn.readNetFromONNX(str(nail_model_path()))
+    mic_dev = discover_microphone(args.mic)
+
+    camera = cv2.VideoCapture(args.camera, cv2.CAP_V4L2)
+    try:
+        if not camera.isOpened():
+            raise RuntimeError(f"Could not open webcam {args.camera}.")
+        camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        camera.set(cv2.CAP_PROP_FPS, 30)
+        camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        if preview:
+            cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL | cv2.WINDOW_KEEPRATIO)
+            cv2.resizeWindow(WINDOW, 800, 600)
+        try:
+            run_loop(
+                cv2, camera, cascade, tongue_net, nail_net,
+                args.tongue_threshold, args.nail_threshold, mic_dev, args.out_dir, preview,
+            )
+        finally:
+            if preview:
+                cv2.destroyAllWindows()
+    finally:
+        camera.release()
+
+
+if __name__ == "__main__":
+    main()

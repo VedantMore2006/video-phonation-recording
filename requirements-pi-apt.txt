@@ -1,8 +1,0 @@
-python3-venv
-v4l-utils
-ffmpeg
-espeak-ng
-alsa-utils
-libgl1
-libegl1
-libportaudio2
