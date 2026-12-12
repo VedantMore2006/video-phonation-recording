@@ -208,23 +208,26 @@ class VoiceMonitor:
             self._thread.join(timeout=2)
 
 
-def mux_to_mkv(video_path, audio_path, mkv_out):
+def mux_to_mkv(video_path, audio_path, mkv_out, actual_fps=30.0):
+    scale = 30.0 / max(actual_fps, 1.0)
     if audio_path and audio_path.exists():
         cmd = [
             "ffmpeg", "-y", "-nostats", "-loglevel", "error",
-            "-i", str(video_path), "-i", str(audio_path),
+            "-itsscale", f"{scale:.6f}", "-i", str(video_path),
+            "-i", str(audio_path),
             "-c:v", "copy", "-c:a", "flac", str(mkv_out),
         ]
     else:
         cmd = [
             "ffmpeg", "-y", "-nostats", "-loglevel", "error",
-            "-i", str(video_path), "-c:v", "copy", str(mkv_out),
+            "-itsscale", f"{scale:.6f}", "-i", str(video_path),
+            "-c:v", "copy", str(mkv_out),
         ]
     subprocess.run(cmd, check=True)
     video_path.unlink(missing_ok=True)
     if audio_path:
         audio_path.unlink(missing_ok=True)
-    print(f"[DEBUG][SAVE] Saved MKV recording to {mkv_out}", flush=True)
+    print(f"[DEBUG][SAVE] Saved MKV ({actual_fps:.2f} FPS) to {mkv_out}", flush=True)
 
 
 def run_loop(
@@ -267,6 +270,8 @@ def run_loop(
 
     writer = None
     voice = None
+    rec_started_at = None
+    frames_written = 0
 
     print("[DEBUG][STAGE] WAIT_FACE: Waiting for a stable face...", flush=True)
 
@@ -299,6 +304,7 @@ def run_loop(
                 # Write raw frame if recording has started
                 if writer is not None:
                     writer.write(frame)
+                    frames_written += 1
 
                 # Stage 1: WAIT_FACE (stabilize 1.5s, then start recording + NAILS)
                 if stage == "WAIT_FACE":
@@ -309,6 +315,8 @@ def run_loop(
                             h, w = frame.shape[:2]
                             fourcc = cv2.VideoWriter_fourcc(*"MJPG")
                             writer = cv2.VideoWriter(str(temp_vid), fourcc, 30.0, (w, h))
+                            rec_started_at = now
+                            frames_written = 0
                             if mic_dev:
                                 voice = VoiceMonitor(mic_dev, temp_wav)
                                 voice.start()
@@ -483,7 +491,9 @@ def run_loop(
                 voice.stop()
             if writer:
                 writer.release()
-                mux_to_mkv(temp_vid, temp_wav if mic_dev else None, final_mkv)
+                elapsed = max(monotonic() - rec_started_at, 0.1) if rec_started_at else 1.0
+                actual_fps = frames_written / elapsed
+                mux_to_mkv(temp_vid, temp_wav if mic_dev else None, final_mkv, actual_fps)
 
 
 def main():
