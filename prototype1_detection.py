@@ -215,7 +215,7 @@ def run_loop(
     swaymsg = shutil.which("swaymsg") if preview and os.environ.get("SWAYSOCK") else None
     float_attempts = 10 if swaymsg else 0
 
-    perf = ResourceLogger(interval=2.0)
+    perf = ResourceLogger(interval=15.0)
     stage = "WAIT_FACE"
     face_stable_since = None
     nail_stable_since = None
@@ -226,6 +226,9 @@ def run_loop(
     phonation_started = False
     phonation_start_t = None
     quiet_window = deque()
+    last_face_count = -1
+    last_nail_count = -1
+    last_tongue_out = None
 
     next_face = next_tongue = next_nail = 0.0
     faces = []
@@ -266,6 +269,12 @@ def run_loop(
                 if now >= next_face:
                     next_face = now + FACE_INTERVAL
                     faces = detect_faces(cv2, cascade, frame)
+                    if len(faces) != last_face_count:
+                        last_face_count = len(faces)
+                        if last_face_count > 0:
+                            print(f"[DEBUG][FACE] Face detected ({last_face_count})", flush=True)
+                        else:
+                            print("[DEBUG][FACE] Face not detected", flush=True)
 
                 # Write raw frame if recording has started
                 if writer is not None:
@@ -297,6 +306,9 @@ def run_loop(
                     if pending_nail is not None and pending_nail.done():
                         nail_dets = pending_nail.result()
                         pending_nail = None
+                        if len(nail_dets) != last_nail_count:
+                            last_nail_count = len(nail_dets)
+                            print(f"[DEBUG][NAILS] Nails detected: {last_nail_count}/{MIN_NAILS}", flush=True)
                     if pending_nail is None and now >= next_nail:
                         next_nail = now + NAIL_INTERVAL
                         crop = frame[top:top + side, left:left + side].copy()
@@ -322,6 +334,13 @@ def run_loop(
                         pending_tongue = None
                         if not discard_tongue:
                             t_score = res
+                            is_out = t_score >= tongue_thresh
+                            if is_out != last_tongue_out:
+                                last_tongue_out = is_out
+                                print(
+                                    f"[DEBUG][TONGUE] Tongue {'OUT' if is_out else 'IN'} (score={t_score:.2f})",
+                                    flush=True,
+                                )
                     if len(faces) == 1 and pending_tongue is None and now >= next_tongue:
                         next_tongue = now + TONGUE_INTERVAL
                         discard_tongue = False
