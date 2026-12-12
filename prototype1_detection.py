@@ -45,16 +45,27 @@ def default_cascade(cv2):
     return SYSTEM_CASCADE
 
 
+def center_roi_bounds(width, height):
+    """Return (x1, y1, x2, y2) for the center 60% width (20% trimmed from each side)."""
+    x1 = round(0.20 * width)
+    x2 = round(0.80 * width)
+    return x1, 0, x2, height
+
+
 def detect_faces(cv2, cascade, frame):
     height, width = frame.shape[:2]
-    scale = min(320 / width, 240 / height, 1.0)
-    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    x1, y1, x2, y2 = center_roi_bounds(width, height)
+    roi = frame[y1:y2, x1:x2]
+    rh, rw = roi.shape[:2]
+    scale = min(320 / rw, 240 / rh, 1.0)
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     if scale < 1.0:
         gray = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     faces = cascade.detectMultiScale(
         cv2.equalizeHist(gray), scaleFactor=1.2, minNeighbors=5, minSize=(40, 40),
     )
-    return [tuple(round(v / scale) for v in face) for face in faces]
+    return [(round(fx / scale) + x1, round(fy / scale) + y1, round(fw / scale), round(fh / scale))
+            for fx, fy, fw, fh in faces]
 
 
 class ResourceLogger:
@@ -280,8 +291,9 @@ def run_loop(
                 # Stage 2: NAILS (stop nail detection once >=2 nails held for 1.0s)
                 elif stage == "NAILS":
                     h, w = frame.shape[:2]
-                    side = round(0.85 * min(w, h))
-                    left, top = (w - side) // 2, (h - side) // 2
+                    rx1, ry1, rx2, ry2 = center_roi_bounds(w, h)
+                    side = round(0.85 * min(rx2 - rx1, ry2 - ry1))
+                    left, top = rx1 + ((rx2 - rx1) - side) // 2, (h - side) // 2
                     if pending_nail is not None and pending_nail.done():
                         nail_dets = pending_nail.result()
                         pending_nail = None
@@ -374,13 +386,15 @@ def run_loop(
 
                 green = (110, 232, 120)
                 white = (235, 235, 235)
+                h, w = frame.shape[:2]
+                rx1, ry1, rx2, ry2 = center_roi_bounds(w, h)
+                cv2.rectangle(frame, (rx1, ry1), (rx2, ry2 - 1), (100, 100, 100), 1)
                 for fx, fy, fw, fh in faces:
                     cv2.rectangle(frame, (fx, fy), (fx + fw, fy + fh), green, 2)
 
                 if stage == "NAILS":
-                    h, w = frame.shape[:2]
-                    side = round(0.85 * min(w, h))
-                    left, top = (w - side) // 2, (h - side) // 2
+                    side = round(0.85 * min(rx2 - rx1, ry2 - ry1))
+                    left, top = rx1 + ((rx2 - rx1) - side) // 2, (h - side) // 2
                     gcol = green if len(nail_dets) >= MIN_NAILS else (200, 200, 200)
                     cv2.rectangle(frame, (left, top), (left + side, top + side), gcol, 2)
                     for (nx, ny, nw, nh), _ in nail_dets:
