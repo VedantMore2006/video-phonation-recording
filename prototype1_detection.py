@@ -241,6 +241,7 @@ def run_loop(
     perf = ResourceLogger(interval=15.0)
     stage = "WAIT_FACE"
     face_stable_since = None
+    no_face_since = None
     nail_stable_since = None
     tongue_stable_since = None
     baseline_since = None
@@ -263,16 +264,42 @@ def run_loop(
     fps = 0.0
     last_t = monotonic()
 
+    def new_session_paths():
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return (
+            out_dir / f".tmp_{stamp}.avi",
+            out_dir / f".tmp_{stamp}.wav",
+            out_dir / f"prototype1_{stamp}.mkv",
+        )
+
+    def finish_session_async():
+        nonlocal writer, voice, rec_started_at, frames_written, temp_vid, temp_wav, final_mkv
+        if voice:
+            voice.stop()
+            voice = None
+        if writer:
+            writer.release()
+            writer = None
+            elapsed = max(monotonic() - rec_started_at, 0.1) if rec_started_at else 1.0
+            actual_fps = frames_written / elapsed
+            t = threading.Thread(
+                target=mux_to_mkv,
+                args=(temp_vid, temp_wav if mic_dev else None, final_mkv, actual_fps),
+                daemon=True,
+            )
+            t.start()
+            bg_mux_threads.append(t)
+        rec_started_at = None
+        frames_written = 0
+
     out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    temp_vid = out_dir / f".tmp_{stamp}.avi"
-    temp_wav = out_dir / f".tmp_{stamp}.wav"
-    final_mkv = out_dir / f"prototype1_{stamp}.mkv"
+    temp_vid, temp_wav, final_mkv = new_session_paths()
 
     writer = None
     voice = None
     rec_started_at = None
     frames_written = 0
+    bg_mux_threads = []
 
     print("[DEBUG][STAGE] WAIT_FACE: Waiting for a stable face...", flush=True)
 
@@ -410,28 +437,59 @@ def run_loop(
                 # Stage 5: PHONATION (wait for voice >= adaptive threshold, >=80% quiet over 7s, or 40s hard stop)
                 elif stage == "PHONATION":
                     if voice is None:
-                        print("[DEBUG][STAGE] No mic available, finishing.", flush=True)
-                        break
-                    if phonation_stage_started and now - phonation_stage_started >= 40.0:
-                        print("[DEBUG][STAGE] 40s phonation timeout reached. Finishing recording...", flush=True)
-                        break
-                    if voice.dbfs >= voice_thresh:
-                        if not phonation_started:
-                            phonation_started = True
-                            phonation_start_t = now
-                            print("[DEBUG][VOICE] Phonation detected.", flush=True)
-                    if phonation_started:
-                        quiet_window.append((now, voice.dbfs < voice_thresh))
-                        while quiet_window and now - quiet_window[0][0] > 7.0:
-                            quiet_window.popleft()
-                        if now - phonation_start_t >= 7.0 and quiet_window:
-                            quiet_ratio = sum(1 for _, q in quiet_window if q) / len(quiet_window)
-                            if quiet_ratio >= 0.80:
-                                print(
-                                    f"[DEBUG][STAGE] 7s window {quiet_ratio * 100:.0f}% quiet. Finishing recording...",
-                                    flush=True,
-                                )
-                                break
+                        print("[DEBUG][STAGE] No mic available, finishing session.", flush=True)
+                        finish_session_async()
+                        no_face_since = None
+                        stage = "STEP_OUT"
+                        print("[DEBUG][STAGE] STEP_OUT: Please step out of the frame for the next session.", flush=True)
+                    elif phonation_stage_started and now - phonation_stage_started >= 40.0:
+                        print("[DEBUG][STAGE] 40s phonation timeout reached. Saving in background...", flush=True)
+                        finish_session_async()
+                        no_face_since = None
+                        stage = "STEP_OUT"
+                        print("[DEBUG][STAGE] STEP_OUT: Please step out of the frame for the next session.", flush=True)
+                    else:
+                        if voice.dbfs >= voice_thresh:
+                            if not phonation_started:
+                                phonation_started = True
+                                phonation_start_t = now
+                                print("[DEBUG][VOICE] Phonation detected.", flush=True)
+                        if phonation_started:
+                            quiet_window.append((now, voice.dbfs < voice_thresh))
+                            while quiet_window and now - quiet_window[0][0] > 7.0:
+                                quiet_window.popleft()
+                            if now - phonation_start_t >= 7.0 and quiet_window:
+                                quiet_ratio = sum(1 for _, q in quiet_window if q) / len(quiet_window)
+                                if quiet_ratio >= 0.80:
+                                    print(
+                                        f"[DEBUG][STAGE] 7s window {quiet_ratio * 100:.0f}% quiet. Saving in background...",
+                                        flush=True,
+                                    )
+                                    finish_session_async()
+                                    no_face_since = None
+                                    stage = "STEP_OUT"
+                                    print("[DEBUG][STAGE] STEP_OUT: Please step out of the frame for the next session.", flush=True)
+
+                # Stage 6: STEP_OUT (wait for frame to clear, then reset for next subject)
+                elif stage == "STEP_OUT":
+                    if len(faces) == 0:
+                        if no_face_since is None:
+                            no_face_since = now
+                        elif now - no_face_since >= 1.5:
+                            temp_vid, temp_wav, final_mkv = new_session_paths()
+                            face_stable_since = None
+                            nail_stable_since = None
+                            tongue_stable_since = None
+                            baseline_since = None
+                            baseline_samples = []
+                            phonation_started = False
+                            phonation_start_t = None
+                            phonation_stage_started = None
+                            quiet_window.clear()
+                            stage = "WAIT_FACE"
+                            print("[DEBUG][STAGE] WAIT_FACE: Ready for next subject...", flush=True)
+                    else:
+                        no_face_since = None
 
                 if not preview:
                     continue
@@ -463,6 +521,7 @@ def run_loop(
                     "TONGUE": f"Show tongue >= {tongue_thresh:.2f} for 2s (now: {t_score:.2f})" if t_score else "Show your tongue for 2s",
                     "NOISE_BASELINE": f"Measuring room noise 3s ({voice.dbfs:.1f} dBFS)" if voice else "No mic",
                     "PHONATION": f"Speak (>{voice_thresh:.1f} dBFS), then 7s silence ({voice.dbfs:.1f} dBFS)" if voice else "No mic",
+                    "STEP_OUT": "Session saved! Please step out of the frame...",
                 }
                 cv2.putText(
                     frame, prompts[stage], (16, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.48, white, 1, cv2.LINE_AA,
@@ -499,6 +558,8 @@ def run_loop(
                 elapsed = max(monotonic() - rec_started_at, 0.1) if rec_started_at else 1.0
                 actual_fps = frames_written / elapsed
                 mux_to_mkv(temp_vid, temp_wav if mic_dev else None, final_mkv, actual_fps)
+            for t in bg_mux_threads:
+                t.join(timeout=10)
 
 
 def main():
