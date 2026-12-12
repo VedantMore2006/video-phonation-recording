@@ -241,7 +241,7 @@ def run_loop(
     perf = ResourceLogger(interval=15.0)
     stage = "WAIT_FACE"
     face_stable_since = None
-    no_face_since = None
+    no_face_frames = 0
     nail_stable_since = None
     tongue_stable_since = None
     baseline_since = None
@@ -444,13 +444,13 @@ def run_loop(
                     if voice is None:
                         print("[DEBUG][STAGE] No mic available, finishing session.", flush=True)
                         finish_session_async()
-                        no_face_since = None
+                        no_face_frames = 0
                         stage = "STEP_OUT"
                         print("[DEBUG][STAGE] STEP_OUT: Please step out of the frame for the next session.", flush=True)
                     elif phonation_stage_started and now - phonation_stage_started >= 40.0:
                         print("[DEBUG][STAGE] 40s phonation timeout reached. Saving in background...", flush=True)
                         finish_session_async()
-                        no_face_since = None
+                        no_face_frames = 0
                         stage = "STEP_OUT"
                         print("[DEBUG][STAGE] STEP_OUT: Please step out of the frame for the next session.", flush=True)
                     else:
@@ -471,18 +471,18 @@ def run_loop(
                                         flush=True,
                                     )
                                     finish_session_async()
-                                    no_face_since = None
+                                    no_face_frames = 0
                                     stage = "STEP_OUT"
                                     print("[DEBUG][STAGE] STEP_OUT: Please step out of the frame for the next session.", flush=True)
 
-                # Stage 6: STEP_OUT (wait for frame to clear, then reset for next subject)
+                # Stage 6: STEP_OUT (wait for 15 consecutive no-face frames, then reset for next subject)
                 elif stage == "STEP_OUT":
                     if len(faces) == 0:
-                        if no_face_since is None:
-                            no_face_since = now
-                        elif now - no_face_since >= 1.5:
+                        no_face_frames += 1
+                        if no_face_frames >= 15:
                             temp_vid, temp_wav, final_mkv = new_session_paths()
                             face_stable_since = None
+                            no_face_frames = 0
                             nail_stable_since = None
                             tongue_stable_since = None
                             baseline_since = None
@@ -494,7 +494,7 @@ def run_loop(
                             stage = "WAIT_FACE"
                             print("[DEBUG][STAGE] WAIT_FACE: Ready for next subject...", flush=True)
                     else:
-                        no_face_since = None
+                        no_face_frames = 0
 
                 if not preview:
                     continue
